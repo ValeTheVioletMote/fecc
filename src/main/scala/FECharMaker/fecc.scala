@@ -36,6 +36,8 @@ import scala.swing.BorderPanel
 import javax.swing.SpringLayout
 import scala.swing.Graphics2D
 import java.nio.file.Path
+import javax.swing.JFileChooser
+import javax.swing.filechooser.FileNameExtensionFilter
 import java.io.File
 import java.awt.image.BufferedImage
 import scala.swing.Frame
@@ -119,43 +121,28 @@ class PointPanel extends scala.swing.Panel {
 }
 
 
-@main def fecc = 
-    FireEmblemCharacterCreator.visible = true
+@main def fecc =
+    val missing = Resources.missing_required
+    if missing.nonEmpty then
+        System.err.println("Missing FE character resources in " + Resources.base.toAbsolutePath)
+        System.err.println("Download the latest release zip and extract its resources/ folder next to the app.")
+        System.err.println("Missing: " + missing.mkString(", "))
+    else FireEmblemCharacterCreator.visible = true
 
 object Resources {
-    val base = Paths.get("resources")
-    val list = base.toFile().listFiles().view
-
+    val base: Path =
+        sys.props.get("fecc.resources")
+            .orElse(sys.env.get("FECC_RESOURCES"))
+            .map(Paths.get(_))
+            .getOrElse(Paths.get("resources"))
+    val list: Seq[File] =
+        Option(base.toFile.listFiles()).map(_.toIndexedSeq.sortBy(_.getName)).getOrElse(Vector.empty)
+    val required = Seq("BlankPortrait.png", "BlankTok.png", "Empty.png", "Emptytok.png")
+    def missing_required: Seq[String] =
+        required.filter(name => !base.resolve(name).toFile.isFile)
 }
 
 
-
-
-enum ColorIndexVal:
-    case Normal
-    case Darker(times: Int = 1)
-    case Lighter(times: Int = 1)
-object ColorIndexVal {
-    private def rec_dark(color: Color, times: Int): Color =
-        if times == 1 then color.darker()
-        else rec_dark( color.darker(), times - 1 )
-
-    private def rec_light(color: Color, times: Int): Color =
-        if times == 1 then color.brighter()
-        else rec_light( color.brighter(), times - 1 )
-
-    def to_color( base: Color, civ: ColorIndexVal ): Color =
-        civ match {
-            case ColorIndexVal.Normal => base
-            case ColorIndexVal.Darker(times) => rec_dark(base, times)
-            case ColorIndexVal.Lighter(times) => rec_light(base, times)
-        }
-}
-type ColorIndices = Map[Int, ColorIndexVal]
-object ColorIndices {
-    def to_shades(cidxs: ColorIndices, color: Color): MapView[Int, Color] =
-        cidxs.mapValues( ColorIndexVal.to_color(color, _) )
-} 
 
 
 object FireEmblemCharacterCreator extends Frame  {
@@ -215,13 +202,11 @@ object FireEmblemCharacterCreator extends Frame  {
 
 
         def export_image(img: BufferedImage, suffix: String=""): Unit =
-            val path = Paths.get("")
-            val file_out_pathstr = path.resolve(filename+suffix+".png").toAbsolutePath().toString()
-            val file_out = File(file_out_pathstr)
-            try
-                ImageIO.write( img, "PNG", file_out )
-            catch
-                _ => println("Unable to write to file: " + file_out_pathstr)
+            val file_out = AppFiles.resolve_file(filename, suffix + ".png")
+            AppFiles.export_png(img, file_out) match
+                case Left(err) =>
+                    Dialog.showMessage(FireEmblemCharacterCreator, s"Unable to write $file_out\n$err", "Export Error", Dialog.Message.Error)
+                case Right(_) => ()
     }
 
     class ImageViewer(private val blank: "Portrait" | "Tok", val dim: Dimension ) extends Elem:
@@ -258,7 +243,7 @@ object FireEmblemCharacterCreator extends Frame  {
         , Map( 4 -> ColorIndexVal.Lighter(), 5 -> ColorIndexVal.Normal, 6 -> ColorIndexVal.Darker()
         , 7 -> ColorIndexVal.Darker(2), 8 -> ColorIndexVal.Darker(3) )
         , prefabs = GameColors.SkinColors, cvpalettes = GameColors.SkinCVP )
-    Skin.set_shades( GameColors.DEFAULT_SKIN_COLOR.map( (civ, color) => ( Skin.cidxs.find((i, ociv) => civ == ociv ).get._1 , color) ).view )
+    Skin.set_shades( GameColors.DEFAULT_SKIN_COLOR.map( (civ, color) => ( Skin.cidxs.find((i, ociv) => civ == ociv ).get._1 , color) ) )
 
     val Metal = ColorSelectDisplay( label_str =  "Metal", color = Color(100, 100, 100, 255)
         , Map(  9 -> ColorIndexVal.Lighter(), 10 -> ColorIndexVal.Normal, 11 -> ColorIndexVal.Darker() )
@@ -291,7 +276,7 @@ object FireEmblemCharacterCreator extends Frame  {
     contents = Body 
 
     font = Font("Calibri", Font.Bold, 12)
-    title = "Fire Emblem Character Creator v3.1.0"
+    title = "Fire Emblem Character Creator v3.2.0"
 
 
     private val __color_mapping: Seq[(String, ColorSelectDisplay)] = 
@@ -308,83 +293,189 @@ object FireEmblemCharacterCreator extends Frame  {
     val toolbox_mapping = __toolbox_mapping.toMap
 
 
+    private var suppressing_redraw = false
+    private var rendered_colors: Set[Int] = Set.empty
+    private var rendered_by_family: Map[String, Set[Int]] = Map.empty
+    private var last_render: Option[RenderResult] = None
+    private var last_palette: PaletteSnapshot = PaletteSnapshot(Map.empty, Map.empty)
+
+    def colors_in_use: Set[Int] = rendered_colors
+    def colors_by_family: Map[String, Set[Int]] = rendered_by_family
+
+    def capture_for_portrait(transparent: Color): Option[PortraitState] =
+        last_render.map(r => GbaPortrait.create(r.fesize_img, r.visible_eye_mask, r.visible_outline_mask, r.visible_skin_mask, last_palette, transparent, r.visible_face_red))
+
+    def palette_snapshot: PaletteSnapshot =
+        PaletteSnapshot(
+            BodyColors.flatMap(c => c.cidxs.keys.map(k => k -> c.shades(k))).toMap,
+            FaceColors.flatMap(c => c.cidxs.keys.map(k => k -> c.shades(k))).toMap,
+            BodyColors.flatMap(c => c.cidxs.keys.map(k => k -> c.display_name)).toMap,
+            FaceColors.flatMap(c => c.cidxs.keys.map(k => k -> c.display_name)).toMap
+        )
+
+    def request_redraw(): Unit =
+        if !suppressing_redraw then draw_images()
+
+    def refresh_after_color_edit(): Unit =
+        sync_aa_colors_to_skin()
+        draw_images()
+        PreviewSelector.refresh()
+
+    private def skin_shade(civ: ColorIndexVal): Color =
+        Skin.cidxs.collectFirst { case (idx, c) if c == civ => Skin.shades(idx) }
+            .getOrElse(GameColors.DEFAULT_SKIN_COLOR(civ))
+
+    val AntiAliasToggle = new scala.swing.CheckBox("AntiAlias") {
+        preferredSize = Dimension(100, 30)
+        tooltip = "Shade pixels under hair; applies on every redraw"
+    }
+    private var aa_shadow_custom = false
+    private var aa_light_custom = false
+    var AntiAliasShadow: Toolbox.BorderColorButton = null
+    AntiAliasShadow = Toolbox.BorderColorButton(skin_shade(ColorIndexVal.Darker()), () => {
+        aa_shadow_custom = true
+        request_redraw()
+    })
+    AntiAliasShadow.preferredSize = Dimension(45, 30)
+    AntiAliasShadow.tooltip = "AA shadow color"
+    var AntiAliasLight: Toolbox.BorderColorButton = null
+    AntiAliasLight = Toolbox.BorderColorButton(skin_shade(ColorIndexVal.Normal), () => {
+        aa_light_custom = true
+        request_redraw()
+    })
+    AntiAliasLight.preferredSize = Dimension(45, 30)
+    AntiAliasLight.tooltip = "AA second-row color"
+
+    private def sync_aa_colors_to_skin(): Unit =
+        if !aa_shadow_custom then AntiAliasShadow.set_color(skin_shade(ColorIndexVal.Darker()))
+        if !aa_light_custom then AntiAliasLight.set_color(skin_shade(ColorIndexVal.Normal))
+    listenTo(AntiAliasToggle)
+    reactions += {
+        case ButtonClicked(`AntiAliasToggle`) => request_redraw()
+    }
+
+    private val rng = new scala.util.Random()
+
+    private def random_index(selector: ImageSelector, allow_empty: Boolean): Int =
+        val max = selector.files.length - 1
+        if max <= 0 then 0
+        else if allow_empty && rng.nextBoolean() then 1 + rng.nextInt(max)
+        else if allow_empty then 0
+        else 1 + rng.nextInt(max)
+
+    def randomize_character(): Unit =
+        suppressing_redraw = true
+        try
+            for tb <- toolbox_options do
+                val allow_empty = tb eq AccessoryTB
+                tb.oselect.set_by_index(random_index(tb.oselect, allow_empty))
+                tb.omanip.slide_offx.set_value(0)
+                tb.omanip.slide_offy.set_value(0)
+                tb.omanip.slide_scale.set_value(100)
+                tb.omanip.slide_rotate.set_value(0)
+                tb.omanip.flip.selected = false
+                tb.border_color_btn.set_color(GameColors.DEFAULT_BORDER_COLOR)
+            TokenTB.set_by_index(random_index(TokenTB, false))
+            for csd <- (BodyColors ++ FaceColors).distinct do
+                if csd.cvpalettes.nonEmpty then
+                    val cvp = csd.cvpalettes(rng.nextInt(csd.cvpalettes.length))
+                    val base = GameColors.ColorValPalette.normal_color(cvp)
+                    csd.set_shades(GameColors.ColorValPalette.to_shades(cvp, csd.cidxs), Some(base))
+        finally suppressing_redraw = false
+        sync_aa_colors_to_skin()
+        draw_images()
+        PreviewSelector.refresh()
+
+    val RandomizeButton = Button("Randomize")(randomize_character())
+    RandomizeButton.preferredSize = FinalButtonsDim
+    RandomizeButton.tooltip = "Random pieces, palettes and token; resets transforms"
+
     object SaverLoader extends Elem {
         private val save_btn = Button("Save"){ export_savefile() }
         save_btn.preferredSize = FinalButtonsDim
-        private val load_btn = Button("Load"){ load_into_tool() }
+        private val load_btn = Button("Load..."){ choose_and_load() }
         load_btn.preferredSize = FinalButtonsDim
 
-        private def sepper(f: String) = "==="+f+"==="
-        private val color_start = sepper("COLOR_START")
-        private val color_end = sepper("COLOR_END")
-        private val toolbox_start = sepper("TOOLBOX_START")
-        private val toolbox_end = sepper("TOOLBOX_END") 
-        private val mapdelim = "::>"
+        private def show_error(msg: String): Unit =
+            Dialog.showMessage(FireEmblemCharacterCreator, msg, "Save/Load Error", Dialog.Message.Error)
 
-        private def string_to_file(path: Path, str: String): Path =
-            val bys = str.getBytes( StandardCharsets.UTF_8 )
-            val fos = Files.newOutputStream(path)
-            fos.write(bys)
-            path
-        
-        private def string_from_file(path: Path): String =
-            String( Files.readAllBytes(path), StandardCharsets.UTF_8 )
-
-
-        // Change tool values, color values, change filename
-        private def load_into_tool() = {
-            val path = Paths.get("")
-            val file_out_pathstr = path.resolve(Exporter.filename+".fecc").toAbsolutePath()
-            val data = string_from_file( file_out_pathstr )
-            val cs = data.indexOf( "\n", data.indexOf(color_start) )+1
-            val ce = data.indexOf( "\n" + color_end )
-            val ts = data.indexOf( "\n", data.indexOf(toolbox_start) )+1
-            val te = data.indexOf( "\n" + toolbox_end )                
-
-            for 
-                undelim <- data.slice(cs, ce).split("\n")
-                kv = undelim.split( Pattern.quote( mapdelim ) )
-                k = kv(0)
-                v = kv(1)
-            do { 
-                // println("k:"+k)
-                // println("v:"+v)
-                color_mapping(k).load_savestring( v )
+        private def validate(data: SaveData): Option[String] =
+            val missing_colors = color_mapping.keySet.diff(data.colors.keySet)
+            if missing_colors.nonEmpty then return Some("Missing color entries: " + missing_colors.mkString(", "))
+            val missing_tools = toolbox_mapping.keySet.diff(data.tools.keySet)
+            if missing_tools.nonEmpty then return Some("Missing toolbox entries: " + missing_tools.mkString(", "))
+            val bad_color = data.colors.exists { (k, v) =>
+                color_mapping.get(k).exists(csd => v.shades.keySet != csd.cidxs.keySet)
             }
-
-            for 
-                undelim <- data.slice(ts, te).split("\n")
-                kv = undelim.split( Pattern.quote( mapdelim ) )
-                k = kv(0)
-                v = kv(1)
-            do { 
-                toolbox_mapping(k).load_savestring( v ) 
+            if bad_color then return Some("Color shade index mismatch")
+            val bad_tool = data.tools.exists { (k, v) =>
+                toolbox_mapping.get(k).exists { tb =>
+                    v.selection_index < 0 || v.selection_index >= tb.oselect.files.length ||
+                    v.offx < -100 || v.offx > 100 || v.offy < -100 || v.offy > 100 ||
+                    v.scale < 0 || v.scale > 300 || v.rotate < -180 || v.rotate > 180
+                }
             }
+            if bad_tool then return Some("Toolbox value outside slider range")
+            if data.token_index < 0 || data.token_index >= TokenTB.files.length then return Some("Token index outside range")
+            None
 
-            val toks = data.indexOf( "\n", data.indexOf(toolbox_end) )+1
-            TokenTB.set_by_index( data.slice(toks, data.length).toInt )
+        private def choose_and_load(): Unit =
+            val dir = AppFiles.resolve_file(Exporter.filename, ".fecc").getParent.toFile
+            val chooser = new JFileChooser(if dir != null && dir.isDirectory then dir else Paths.get("").toAbsolutePath.toFile)
+            chooser.setDialogTitle("Load FE Character Creator Save")
+            chooser.setFileFilter(new FileNameExtensionFilter("FE Character Creator saves (*.fecc)", "fecc"))
+            val preset = AppFiles.resolve_file(Exporter.filename, ".fecc").toFile
+            if preset.isFile then chooser.setSelectedFile(preset)
+            if chooser.showOpenDialog(FireEmblemCharacterCreator.peer) == JFileChooser.APPROVE_OPTION then
+                val chosen = chooser.getSelectedFile.toPath.toAbsolutePath
+                load_file(chosen).foreach { _ =>
+                    Exporter.filename = chosen.toString.stripSuffix(".fecc")
+                }
 
-        }
+        private def load_file(file_in: Path): Option[Unit] =
+            val parsed = for
+                text <- AppFiles.load_text(file_in)
+                data <- SaveCodec.parse(text)
+            yield data
+            parsed match
+                case Left(err) =>
+                    show_error(s"Could not load $file_in\n$err")
+                    None
+                case Right(data) =>
+                    validate(data) match
+                        case Some(err) =>
+                            show_error(s"Could not load $file_in\n$err")
+                            None
+                        case None =>
+                            suppressing_redraw = true
+                            try
+                                data.colors.foreach((k, v) => color_mapping.get(k).foreach(_.apply_saved(v)))
+                                data.tools.foreach((k, v) => toolbox_mapping.get(k).foreach(_.apply_saved(v)))
+                                TokenTB.set_by_index(data.token_index)
+                                data.anti_alias.foreach { aa =>
+                                    AntiAliasToggle.selected = aa.enabled
+                                    aa_shadow_custom = true
+                                    aa_light_custom = true
+                                    AntiAliasShadow.set_color(aa.shadow_color)
+                                    AntiAliasLight.set_color(aa.light_color)
+                                }
+                            finally suppressing_redraw = false
+                            draw_images()
+                            PreviewSelector.refresh()
+                            Some(())
 
-        private def export_savefile() = {
-            val colors = (
-            for 
-                (k,v) <- color_mapping
-            yield k + mapdelim + v.savestring).mkString("\n")
-            val tbxs = (
-            for
-                (k,v) <- toolbox_mapping
-            yield k + mapdelim + v.savestring).mkString("\n")
+        private def export_savefile(): Unit =
+            val data = SaveData(
+                colors = color_mapping.map((k, v) => k -> v.saved).toMap,
+                tools = toolbox_mapping.map((k, v) => k -> v.saved).toMap,
+                token_index = TokenTB.selection_index,
+                anti_alias = Some(SavedAntiAlias(AntiAliasToggle.selected, AntiAliasShadow.get_color, AntiAliasLight.get_color))
+            )
+            val file_out = AppFiles.resolve_file(Exporter.filename, ".fecc")
+            AppFiles.save_text(file_out, SaveCodec.serialize(data)) match
+                case Left(err) => show_error(s"Could not save $file_out\n$err")
+                case Right(_) => ()
 
-            val data = color_start + "\n" + colors + "\n" + color_end + "\n" 
-                + toolbox_start + "\n" + tbxs + "\n" + toolbox_end + "\n" 
-                + TokenTB.selection_index
-
-            val path = Paths.get("")
-            val file_out_pathstr = path.resolve(Exporter.filename+".fecc").toAbsolutePath()
-            string_to_file( file_out_pathstr, data )
-        }
-        
         preferredSize = FinalTextsDim + ( 0 , FinalButtonsDim.height )
         val children = Seq( ElemLiteral( save_btn ), ElemLiteral( load_btn, rely=FinalButtonsDim.height ) )
     }
@@ -423,379 +514,79 @@ object FireEmblemCharacterCreator extends Frame  {
 
     Body.render_elem( ColorCounter, GeneralPadding + toolbox_options.length * toolbox_options(0).preferredSize.width + GeneralPadding, row2_y )
 
-    val AntiAliasButton = Button("AntiAlias")(draw_antialias())
-    AntiAliasButton.preferredSize = FinalButtonsDim
-    Body.render_elem( ElemLiteral(AntiAliasButton), ColorCounter.peer.getX(), GeneralPadding + ColorCounter.peer.getY() + ColorCounter.preferredSize.height )
+    val aa_x = ColorCounter.peer.getX()
+    val aa_y = GeneralPadding + ColorCounter.peer.getY() + ColorCounter.preferredSize.height
+    Body.render_elem( ElemLiteral(AntiAliasToggle), aa_x, aa_y )
+    Body.render_elem( ElemLiteral(AntiAliasShadow, relx=100), aa_x, aa_y )
+    Body.render_elem( ElemLiteral(AntiAliasLight, relx=145), aa_x, aa_y )
 
-    Body.render_elem( Exporter, AntiAliasButton.peer.getX(), GeneralPadding + AntiAliasButton.peer.getY() + AntiAliasButton.preferredSize.height )
+    Body.render_elem( Exporter, aa_x, aa_y + FinalButtonsDim.height )
 
-    Body.render_elem( SaverLoader, AntiAliasButton.peer.getX(), GeneralPadding + Exporter.peer.getY() + Exporter.preferredSize.height  )
+    private val saver_y = aa_y + FinalButtonsDim.height + Exporter.preferredSize.height
+    Body.render_elem( SaverLoader, aa_x, saver_y )
+    Body.render_elem( ElemLiteral(RandomizeButton), aa_x, saver_y + SaverLoader.preferredSize.height )
 
     private val tool_height = row2_y + toolbox_options(0).preferredSize.height
 
-    PreviewSelector.set_size(Dimension( (FinalButtonsDim.width * 1.5).toInt, tool_height ))
-
-    Body.render_elem( PreviewSelector, GeneralPadding + upper_right_offset, 0 )
-    upper_right_offset += PreviewSelector.preferredSize.width
-
-
-    bounds = Rectangle(100, 100, GeneralPadding + upper_right_offset, tool_height + GeneralPadding * 3 )
+    // selector popups are modal overlays now; right side is the GBA portrait / animation workspace
+    val RightStage = new PortraitPanel
+    RightStage.preferredSize = Dimension(330, tool_height)
+    Body.render_elem( ElemLiteral(RightStage), GeneralPadding + upper_right_offset, 0 )
+    upper_right_offset += RightStage.preferredSize.width
 
 
-
-        
-
-    def draw_images(): Unit = {
-        val pMin = 0;
-        val portrait = deep_copy( Portrait.blank_img )
-        val portrait_1t1 = deep_copy_sized( Exporter.FESmallDim.width, Exporter.FESmallDim.height )
-        // var token = new BufferedImage(128, 128, BufferedImage.TYPE_INT_ARGB)
-        var pixel: Color = null
-        var new_pixel: Color = null
-
-        val TBOs = toolbox_options.sortBy(_.draw_priority)
-
-        val unique_colors = scala.collection.mutable.Set.empty[Color]
+    // keep original window height; portrait panel scrolls at a usable speed instead of growing the window
+    bounds = Rectangle(100, 100, GeneralPadding + upper_right_offset + GeneralPadding, tool_height + GeneralPadding * 3 )
+    draw_images()
 
 
-        def draw_pixel( img: BufferedImage, x: Int, y: Int, dx: Int, dy: Int, parser: PixelParser.Type, border_color: Color ): Unit = {
-            val xdx = x+dx
-            val ydy = y+dy
-            val ox = xdx*2
-            val oy = ydy*2
-            if ( oy >= pMin && oy < portrait.getHeight() && ox > pMin && ox < portrait.getWidth() ) {
-                pixel = Color( img.getRGB( x, y ), true )
-                if(pixel.getAlpha() != 0) {
-                    new_pixel = PixelParser(pixel, parser, border_color)
-                    unique_colors += new_pixel
-                    val rgb = new_pixel.getRGB()
 
-                    //Image size x4
-
-                    portrait_1t1.setRGB( xdx, ydy, rgb )
-                    for 
-                        dx <- 0 to 1
-                        dy <- 0 to 1
-                        ax = ox + dx
-                        ay = oy + dy
-                    do
-                        portrait.setRGB( ax, ay, rgb )                        
-                }
-            }
-        }
-
-        for tbo <- TBOs
-            b <- tbo.oselect.get_back_image()
-            img = adjust_img(img=b, scale=tbo.get_scale, rotate=tbo.get_rotate)
-            x <- pMin until img.getWidth()
-            y <- pMin until img.getHeight()
-            dy = ( ( tbo.get_offy / 100.0) * portrait.getHeight() / 2 ).toInt
-            dx = ( ( tbo.get_offx / 100.0) * portrait.getWidth() / 2 ).toInt
-        do draw_pixel(img=img, x=x, y=y , dx=dx, dy=dy, parser=tbo.pixel_parser, tbo.border_color_btn.get_color)
-
-        for
-            tbo <- TBOs
-            img = adjust_img(img=tbo.oselect.get_image(), scale=tbo.get_scale, rotate=tbo.get_rotate)
-            x <- pMin until img.getWidth()
-            y <- pMin until img.getHeight()
-            dy = ( ( tbo.get_offy / 100.0) * portrait.getHeight() / 2 ).toInt
-            dx = ( ( tbo.get_offx / 100.0) * portrait.getWidth() / 2 ).toInt
-        do draw_pixel(img=img, x=x, y=y , dx=dx, dy=dy, parser=tbo.pixel_parser, tbo.border_color_btn.get_color)
-
-        val tok_tb_img = TokenTB.get_image()
-        val token = deep_copy_sized( tok_tb_img.getWidth * 2, tok_tb_img.getHeight * 2, TokenImg.blank_img )
-        val token_1t1 = deep_copy_sized( tok_tb_img.getWidth, tok_tb_img.getHeight, TokenImg.blank_img )
-
-        for
-            x <- pMin until tok_tb_img.getWidth()
-            y <- pMin until tok_tb_img.getHeight()
-            px = Color( tok_tb_img.getRGB( x, y ), true )
-            if px.getAlpha() != 0
-            np = PixelParser( px, PixelParser.Type.Body, DEFAULT_BORDER_COLOR ).getRGB()
-        do {
-            token_1t1.setRGB( x, y, np )
-            for
-                dx <- 0 to 1
-                dy <- 0 to 1
-                ox = x * 2
-                oy = y * 2
-            do {
-                token.setRGB( ox + dx, oy + dy, np )
-            }
-        }
-            
-
-
-        ColorCounter.set( unique_colors.size )
-        Portrait.panel.setImage( portrait )
-        Portrait.fesize_img = portrait_1t1
+    def draw_images(): Unit =
+        val palette = palette_snapshot
+        def spec(name: String, tb: OptionToolbox): LayerSpec =
+            LayerSpec(
+                name,
+                tb.oselect.get_image(),
+                tb.oselect.get_back_image(),
+                tb.pixel_parser,
+                tb.draw_priority,
+                PieceSettings(
+                    offx = tb.get_offx,
+                    offy = tb.get_offy,
+                    scale = Math.round(tb.get_scale * 100).toInt,
+                    rotate = tb.get_rotate,
+                    flip_x = tb.get_flip,
+                    border_color = tb.border_color_btn.get_color
+                )
+            )
+        val layers = Seq(
+            spec("face", Face),
+            spec("armor", Armor),
+            spec("hair", HairTB),
+            spec("accessory", AccessoryTB)
+        )
+        val aa =
+            if AntiAliasToggle.selected then
+                Some(AntiAliasSpec(
+                    skin_indices = Skin.cidxs.keySet,
+                    shadow_color = AntiAliasShadow.get_color,
+                    light_color = AntiAliasLight.get_color
+                ))
+            else None
+        val result = Renderer.render(
+            Portrait.blank_img,
+            RenderRequest(layers, palette, TokenTB.get_image(), aa)
+        )
+        rendered_colors = result.colors_used
+        rendered_by_family = result.colors_by_family
+        last_render = Some(result)
+        last_palette = palette
+        ColorCounter.set(result.unique_colors)
+        Portrait.panel.setImage(result.portrait)
+        Portrait.fesize_img = result.fesize_img
         Portrait.panel.repaint()
-        TokenImg.panel.setImage( token )
-        TokenImg.fesize_img = token_1t1
+        TokenImg.panel.setImage(result.token)
+        TokenImg.fesize_img = result.token_fesize
         TokenImg.panel.repaint()
-    }
-
-    def draw_antialias() =
-    {
-        val portrait = Portrait.panel.image
-        val hairimg = HairTB.oselect.get_image()
-        val faceimg = Face.oselect.get_image()
-
-        class CoordTranslator( ot: OptionToolbox ):
-            val img = adjust_img(img=ot.oselect.get_image(), scale=ot.get_scale, rotate=ot.get_rotate)
-            private val dx = ( ( ot.get_offx / 100.0 ) * portrait.getWidth() / 2 ).toInt
-            private val dy = ( ( ot.get_offy / 100.0 ) * portrait.getHeight() / 2 ).toInt
-            val img_to_portrait = (for 
-                x <- 0 until img.getWidth()
-                y <- 0 until img.getHeight()
-                if Color( img.getRGB(x,y), true ).getAlpha() != 0
-            yield ( (x,y) -> (x+dx, y+dy) )).toMap
-            val portrait_to_img = img_to_portrait.map( (k,v) => (v,k) ).toMap
-            def has_adjacent_img_blank( coords: (Int, Int) ): Boolean =
-                has_adjacent_img_blank( coords._1, coords._2 )
-            def has_adjacent_img_blank( img_x: Int, img_y: Int ): Boolean =
-                var has_blank = false
-                for 
-                    x <- -1 to 1
-                    y <- -1 to 1
-                    nx = img_x+x
-                    if nx < img.getWidth()
-                    ny = img_y+y
-                    if ny < img.getHeight()
-                    if Color( img.getRGB( nx, ny ), true ).getAlpha() == 0
-                do has_blank = true
-            
-                has_blank
-
-            protected case class DirectionalFind( img_coords: (Int, Int), directions: (Int, Int) )
-            /**
-             * Given a set of coords, check all around the coords for 
-                 new coords (with the direction the coords were required)
-                 that exist on the other image and not on the current image
-             * @return Returns a mapping of the Portrait Coords to the DirectionalFind 
-                    (which has the image coords of the other image 
-                    and the direction in which they were found)
-            */ 
-            def adjacent_points( img_coords: (Int, Int), other: CoordTranslator ) =
-                val src_portrait_coords = img_to_portrait( img_coords )
-                (for
-                    x <- -1 to 1
-                    y <- -1 to 1
-                    if (x == 0 && y == 0) == false
-                    && ( x != y )
-                    px = src_portrait_coords._1 + x
-                    py = src_portrait_coords._2 + y
-                    c <- other.portrait_to_img.get( ( px, py ))
-                    if portrait_to_img.contains( ( px, py ) ) == false
-                yield ( (px, py) -> DirectionalFind(c, (x, y)) )).toMap
-                
-
-        val HAIRT = CoordTranslator( HairTB )
-        val FACET = CoordTranslator( Face )
-
-
-        val rixmap = for
-            (idx, civ) <- Skin.cidxs
-        yield ( ( civ match {
-            case ColorIndexVal.Darker(n) => n
-            case ColorIndexVal.Lighter(n) => -n
-            case ColorIndexVal.Normal => 0
-        } ) 
-        -> (idx, Skin.shades(idx)) )
-        
-        val ncDark = rixmap(1)._2.getRGB()
-        val ncLight = rixmap(0)._2.getRGB()
-
-        def can_override_face_pixel( prt_x: Int, prt_y: Int, rixmap_threshold: Int = 1 ): Boolean =
-            val img_coords = FACET.portrait_to_img( (prt_x, prt_y) )
-            val override_ridx = Color(FACET.img.getRGB( img_coords._1, img_coords._2 ), true).getRed() / 10
-            (for 
-                rmi <- rixmap.find( (_, rixand) => rixand._1 == override_ridx )
-            yield rmi._1 < rixmap_threshold).getOrElse(false)
-
-        def op_on_scaled(x: Int, y: Int)(op: (new_x: Int, new_y: Int) => Unit): Unit =
-            val nx = x * 2
-            val ny = y * 2
-            for
-                ox <- 0 to 1
-                oy <- 0 to 1
-            do op( nx+ox, ny+oy )
-
-
-        val written_pixels = scala.collection.mutable.ArrayBuffer.empty[(Int, Int)]
-        for
-            x <- 0 until portrait.getWidth()
-            y <- 0 until portrait.getHeight()
-            img_coords <- HAIRT.portrait_to_img.get( x, y )
-            hair_px = Color(HAIRT.img.getRGB( img_coords._1, img_coords._2), true )
-            if hair_px.getAlpha() != 0 && HAIRT.has_adjacent_img_blank( img_coords )
-            aps = HAIRT.adjacent_points( img_coords, FACET )
-            if aps.size > 0
-        do {
-
-            // Loop through all of the Adjacent Points - i.e. pixels next to the hair border that are part of the face
-            // Set the inital color darker then move out 1 square more in the same direction as the pixel was found
-                // and make that a shade lighter
-            for a <- aps do {
-                // Portrait coordinates
-                val (apx, apy) = a._1
-                
-                if can_override_face_pixel(apx, apy, 2) then
-                    written_pixels += ( a._1 )
-                    op_on_scaled(apx, apy) { (nx, ny) =>
-                        portrait.setRGB( nx, ny, ncDark )
-                    }
-                    Portrait.fesize_img.setRGB( apx, apy, ncDark )
-                    
-
-                // Extend the FACE img coords by another px in the same direction
-                // We'll need to verify that this is again not our hair 
-                    // & is a skin pixel that we can also override
-
-                val (dx, dy) = a._2.directions
-                val (ix, iy) = a._2.img_coords
-                val (lix, liy) = (ix + dx, iy + dy)
-
-                // The checks here: 
-                    // First, make sure it's a color we *should* override. That is, a lighter color.
-                    // We do that by getting the RedIndex & checking against the Rixmap.
-
-                    // Then, we need to make sure the pixel is actually on the portrait
-                    // Finally, check if this is a pixel we've already colored darker via written_pixels
-
-                for
-                    (epx, epy) <- FACET.img_to_portrait.get( lix, liy )
-                    if written_pixels.contains( ( epx , epy ) ) == false
-                    && HAIRT.portrait_to_img.contains( (epx, epy) ) == false
-                    && can_override_face_pixel( epx, epy ) 
-                do {
-                        Portrait.fesize_img.setRGB( epx, epy, ncLight )
-                        op_on_scaled( epx, epy ) { (nx, ny) =>
-                            portrait.setRGB( nx, ny, ncLight )
-                        }
-                    }
-            }
-
-            // op_on_scaled(x, y) { (nx, ny) => 
-
-
-                
-            //     portrait.setRGB( nx, ny, Color(0,255,0,255).getRGB() )
-            // }
-            // for
-        }
-        Portrait.panel.repaint() 
-    }
 
 }
-
-def deep_copy(bi: BufferedImage): BufferedImage =
-    val cm = bi.getColorModel()
-    new BufferedImage( cm, bi.copyData(null), cm.isAlphaPremultiplied(), null )
-
-def deep_copy_sized(w: Int, h: Int, bi: BufferedImage = FireEmblemCharacterCreator.Portrait.blank_img): BufferedImage =
-    val cm = bi.getColorModel()
-    new BufferedImage( cm , cm.createCompatibleWritableRaster(w, h) 
-        , cm.isAlphaPremultiplied() , null )
-    
-
-
-
-//RECOLORS EVERYTHING
-    //The included images all have red values corresponding to what they are.
-    //This is why eye and hair color match, because they share the same range of values (1-3)
-    //E.g. face color is 51, the lighter parts are 42, and darker parts are 60+, corresponding to case 4-8.
-        //Given that the max value is 25 (255), if the image eyes were changed to have red values above 210,
-        //they could be separated from the hair
-        //Alternatively, if the pixel could be confirmed as part of the hair or face, a simple if statement would fix it
-
-
-object PixelParser {
-    enum Type:
-        case Body, Face
-    
-    private var BodyCSDMap: Map[Int, ColorSelectDisplay] = Map()
-    private var BodyColorMap: Map[Int, () => Color] = Map( )
-    private var FaceCSDMap: Map[Int, ColorSelectDisplay] = Map()
-    private var FaceColorMap: Map[Int, () => Color] = Map( )
-    private val blank = Color(0,0,0,0)
-    // private val black = Color.BLACK
-
-    private def get_csd( red_idx: Int, place: PixelParser.Type ): Option[ColorSelectDisplay] =
-        if place == Type.Body && BodyCSDMap.contains(red_idx) then Some(BodyCSDMap(red_idx))
-        else if place == Type.Face && FaceCSDMap.contains(red_idx) then Some(FaceCSDMap(red_idx))
-        else{
-            val m_csd = ( if place == Type.Body then FireEmblemCharacterCreator.BodyColors else FireEmblemCharacterCreator.FaceColors )
-            .find( _.cidxs.contains( red_idx ) )
-            for csd <- m_csd do
-                if place == Type.Body then
-                    BodyCSDMap = BodyCSDMap + ( red_idx -> csd )
-                else
-                    FaceCSDMap = FaceCSDMap + ( red_idx -> csd )
-            m_csd
-        }
-
-    def apply(pixel: Color, place: PixelParser.Type, border_color: Color): Color =
-        if pixel.getAlpha() == 0 then blank
-        else
-            val red_index = pixel.getRed() / 10
-            if red_index == 0 then border_color
-            else
-                val getter = (if place == Type.Body then BodyColorMap else FaceColorMap )
-                .get( red_index )
-                .getOrElse( {
-                    val nc = get_csd(red_index, place) match {
-                        case Some(csd) => () =>  csd.shades(red_index)
-                        case None => () => Color.WHITE
-                    }
-                    if place == Type.Body then
-                        BodyColorMap = BodyColorMap + ( red_index -> nc )
-                    else
-                        FaceColorMap = FaceColorMap + ( red_index -> nc )
-                    
-                    nc
-                } )
-
-
-                getter()
-
-}
-
-def adjust_img( img: BufferedImage, scale: Float, rotate: Int ): BufferedImage =
-    if scale == 1.0 && rotate == 0 then img
-    else
-        var ret = if scale != 1.0 then resize_buffimg( img, scale ) else img
-        ret = if rotate != 0 then rotate_buffimg( ret, rotate ) else ret
-        ret
-
-
-def resize_buffimg(src: BufferedImage, ratio: Double): BufferedImage =
-    val (h,w) = ((src.getHeight() * ratio).toInt, (src.getWidth() * ratio).toInt)
-    val ret = BufferedImage(w, h, src.getTransparency())
-    val at = AffineTransform()
-    at.scale(ratio, ratio)
-    AffineTransformOp(at, AffineTransformOp.TYPE_NEAREST_NEIGHBOR).filter(src, ret)
-
-
-
-def rotate_buffimg(src: BufferedImage, angle: Double): BufferedImage =
-    val rads = Math.toRadians( angle )
-    val sin = Math.abs( Math.sin( rads ) )
-    val cos = Math.abs( Math.cos( rads ) )
-    val w = src.getWidth()
-    val h = src.getHeight()
-    val new_w: Int = Math.floor( w * cos + h * sin ).toInt
-    val new_h: Int = Math.floor( h * cos + w * sin ).toInt
-    val rotated = BufferedImage( new_w, new_h, if src.getTransparency() == Transparency.OPAQUE then BufferedImage.TYPE_INT_RGB else BufferedImage.TYPE_INT_ARGB )
-    val g2d = rotated.createGraphics()
-    val at = AffineTransform()
-    at.translate( (new_w - w) / 2, (new_h - h) / 2 )
-    at.rotate(rads, w/2, h/2)
-    g2d.setTransform(at)
-    g2d.drawImage(src, 0, 0, null)
-    g2d.dispose()
-    rotated
-    // g2d.setColor(Color.RED)
-    // g2d.drawRect(0,0,new_w-1, new_h-1)
-
-

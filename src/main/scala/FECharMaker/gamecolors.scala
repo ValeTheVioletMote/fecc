@@ -23,7 +23,7 @@ object GameColors {
                 ColorIndexVal.Darker(1) -> dark1, ColorIndexVal.Darker(2) -> dark2, ColorIndexVal.Darker(3) -> dark3,
         )
         def to_shades( cvp: ColorValPalette, cidxs: ColorIndices ): Map[Int, Color] =
-            cidxs.mapValues( cvp(_) ).toMap
+            cidxs.view.mapValues( cvp(_) ).toMap
         
         def normal_color( cvp: ColorValPalette ) =
             cvp( ColorIndexVal.Normal )

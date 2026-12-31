@@ -3,6 +3,7 @@ package FECharMaker
 import java.awt.Color
 import scala.swing.ColorChooser
 import javax.swing.colorchooser.AbstractColorChooserPanel
+import javax.swing.border.LineBorder
 import FECharMaker.GameColors.ColorValPalette
 import scala.swing.Button
 import java.awt.Dimension
@@ -10,8 +11,8 @@ import scala.swing.Dialog
 import scala.swing.BoxPanel
 import scala.swing.Orientation
 import FECharMaker.ColorToolbox.ColorSelectDisplay
-import FECharMaker.FireEmblemCharacterCreator.draw_images
 import scala.swing.Component
+import scala.swing.Label
 import java.awt.Graphics2D
 
 object ColorDialog {
@@ -50,10 +51,19 @@ object ColorDialog {
 
     private var state: ReqOperation = ReqOperation.NoOp
 
+    private def used_colors: Set[Int] =
+        disp match
+            case Some(target) =>
+                val by_family = FireEmblemCharacterCreator.colors_by_family
+                if by_family.isEmpty then FireEmblemCharacterCreator.colors_in_use
+                else by_family.filter(_._1 != target.display_name).values.flatten.toSet
+            case None => FireEmblemCharacterCreator.colors_in_use
+
     private val chooser = new ColorChooser {
         peer.setPreviewPanel( new ColorShadePreview().peer )
         peer.addChooserPanel( PaletteChooser )
         peer.addChooserPanel( FullPaletteChooser )
+        peer.addChooserPanel( InUseChooser )
     }
 
     def disp: Option[ColorSelectDisplay] = 
@@ -76,6 +86,7 @@ object ColorDialog {
     private val di = new Dialog() {
         val box = BoxPanel(Orientation.Vertical)
         box.contents += chooser
+        box.contents += Label("Green = color in use. Amber = palette partial overlap.")
         val btnbox = BoxPanel(Orientation.Horizontal)
         box.contents += btnbox
         btnbox.contents ++= Seq(
@@ -87,16 +98,16 @@ object ColorDialog {
                     case ReqOperation.Shade(disp, local_shades, ridx) => {
                         val ns = local_shades + ( ridx -> chooser.color )
                         state = ReqOperation.Shade( disp, ns , ridx ) 
-                        disp.set_shades( ns.view )
+                        disp.set_shades( ns )
                     }
                     case ReqOperation.PaletteOverride( disp, local_shades ) => {
-                        disp.set_shades( local_shades.view )
+                        disp.set_shades( local_shades )
                     }
                     case ReqOperation.Basic( _, cb ) => cb(chooser.color)
                     case ReqOperation.NoOp => ()
                 }
                 this.close()
-                draw_images()
+                FireEmblemCharacterCreator.refresh_after_color_edit()
             },
             Button("Cancel") {
                 this.close()
@@ -105,8 +116,8 @@ object ColorDialog {
                 state match {
                     case ReqOperation.Palette(d) => chooser.color = d.color
                     case ReqOperation.Shade(d, _, i) => { 
-                        state = ReqOperation.Shade( d, d.shades.toMap, i ) 
-                        chooser.color = state.asInstanceOf[ReqOperation.Shade].local_shades( i )
+                        state = ReqOperation.Shade( d, d.shades, i )
+                        chooser.color = d.shades( i )
                     }
                     case ReqOperation.Basic(init, _) => chooser.color = init
                     case ReqOperation.PaletteOverride(d, _) => {
@@ -123,15 +134,17 @@ object ColorDialog {
         contents = box
     }
     def open( color: Color, callback: Color => Unit ): Unit =
-        di.visible = true
         state = ReqOperation.Basic(init=color, cb=callback)
         chooser.color = color
-    def open(color_disp: ColorSelectDisplay, red_index: Option[Int] = None ): Unit =
+        PaletteChooser.buildChooser()
+        FullPaletteChooser.buildChooser()
+        InUseChooser.buildChooser()
         di.visible = true
+    def open(color_disp: ColorSelectDisplay, red_index: Option[Int] = None ): Unit =
         red_index match {
             case Some(ri) => {
-                state = ReqOperation.Shade( color_disp, local_shades= color_disp.shades.toMap, red_index= ri )
-                chooser.color = state.asInstanceOf[ReqOperation.Shade].local_shades( ri )
+                state = ReqOperation.Shade( color_disp, local_shades= color_disp.shades, red_index= ri )
+                chooser.color = color_disp.shades( ri )
             }
             case None => {
                 state = ReqOperation.Palette( color_disp )
@@ -141,6 +154,8 @@ object ColorDialog {
 
         PaletteChooser.buildChooser()
         FullPaletteChooser.buildChooser()
+        InUseChooser.buildChooser()
+        di.visible = true
 
 
     object PaletteChooser extends AbstractColorChooserPanel {
@@ -148,8 +163,8 @@ object ColorDialog {
         override val preferredSize = Dimension(500, 300)
         def buildChooser(): Unit =
             PaletteChooser.setLayout( WrapLayout(0, 1, 1) )
+            PaletteChooser.removeAll()
             disp.foreach( d => {
-                PaletteChooser.removeAll()
                 for color <- d.prefabs do
                     add( make_color_button(color).peer )
             } )
@@ -164,6 +179,11 @@ object ColorDialog {
             }
             btn.preferredSize = Dimension(20,20)
             btn.background = color
+            if used_colors.contains(color.getRGB) then
+                btn.border = LineBorder(new Color(20, 170, 60), 3)
+                btn.tooltip = ColorCodec.encode(color) + " - already in use"
+            else
+                btn.tooltip = ColorCodec.encode(color)
             btn
     }
 
@@ -172,8 +192,8 @@ object ColorDialog {
         override val preferredSize = Dimension(500, 300)
         def buildChooser(): Unit =
             FullPaletteChooser.setLayout( WrapLayout(0, 1, 1) )
+            FullPaletteChooser.removeAll()
             disp.foreach( d => {
-                FullPaletteChooser.removeAll()
                 for 
                     cvp <- d.cvpalettes 
                     (civ, color) <- cvp
@@ -192,6 +212,12 @@ object ColorDialog {
         def getSmallDisplayIcon() = null
         def getLargeDisplayIcon() = null
 
+        private def palette_overlap(cvp: ColorValPalette): (Int, Int) =
+            disp.map { d =>
+                val cols = ColorValPalette.to_shades(cvp, d.cidxs).values.toSeq
+                (cols.count(c => used_colors.contains(c.getRGB)), cols.length)
+            }.getOrElse((0, 0))
+
         def make_palette_button(cvp: ColorValPalette): Button =
             val color_normal = ColorValPalette.normal_color( cvp )
             val btn = Button("") {
@@ -209,7 +235,41 @@ object ColorDialog {
             }
             btn.preferredSize = Dimension(20,20)
             btn.background = color_normal
+            val (hits, total) = palette_overlap(cvp)
+            if hits > 0 && hits == total then
+                btn.border = LineBorder(new Color(20, 170, 60), 3)
+                btn.tooltip = s"All $total colors already in use - saves $total palette slots"
+            else if hits > 0 then
+                btn.border = LineBorder(new Color(230, 150, 0), 3)
+                btn.tooltip = s"$hits of $total colors already in use - saves $hits palette slots"
+            else
+                btn.tooltip = ColorCodec.encode(color_normal)
             btn
+    }
+
+    object InUseChooser extends AbstractColorChooserPanel {
+        override val preferredSize = Dimension(500, 300)
+        def buildChooser(): Unit =
+            InUseChooser.setLayout( WrapLayout(0, 1, 1) )
+            InUseChooser.removeAll()
+            val colors = used_colors.toSeq.sorted
+            if colors.isEmpty then
+                add(Label("No opaque colors in the portrait yet").peer)
+            else
+                for rgb <- colors do
+                    val color = new Color(rgb & 0xFFFFFF)
+                    val btn = Button("") { chooser.color = color }
+                    btn.preferredSize = Dimension(24, 24)
+                    btn.background = color
+                    btn.border = LineBorder(new Color(80, 80, 80), 1)
+                    btn.tooltip = ColorCodec.encode(color)
+                    add(btn.peer)
+            revalidate()
+            repaint()
+        def updateChooser(): Unit = {}
+        def getDisplayName(): String = "In Use"
+        def getSmallDisplayIcon() = null
+        def getLargeDisplayIcon() = null
     }
 
 
