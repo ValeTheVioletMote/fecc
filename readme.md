@@ -28,6 +28,16 @@ v3 Changelog:
 - Saving & Loading
 
 
+v3.2.0 Changelog:
+- Load button now offers a filepicker that looks for .fecc files. 
+- AntiAlias is now a persistent toggle, only shades downward, never overwrites upper layers, and its two colors are selectable
+- Sliders have editable number fields with -/+ buttons
+- Added horizontal piece flipping and a Randomize button
+- Piece/token preview picker is now an in-window modal overlay 
+- Color Pickers now show other colors in use to help with reducing color count.
+- Right side is now the GBA portrait workspace: Render to Portrait, auto/manual mouth+eye crops, optional mouth/blink frame generation, 32x32 chibi draft, transparent sentinel color, and palette report
+- GBA Portrait Workspace: There is now an area to render your headshot into a GBA portrait, with selectable cropping and some automatic rough frames you can guide with the Picker tools.
+
 v3.1.0 Changelog: 
 - Critical Bug Fixed: Closing the window doesn't kill java instance (causes many instances of java to lurk each time you close - please check your task manager to kill lingering instances)
 - Bug Fixed: Save/Load not working on old java versions (commonly found installed on Windows)
@@ -50,3 +60,4 @@ v3.0.x Changelog:
 - Feature Added: 382040 as the default outline (fe8)
 - Feature Added: F8F8C0 F8D070 E89850 987048 604848 (ephraim skin) as a new palette for skin & as the default skin
 - Note, the colors are thanks to Rawr776.
+

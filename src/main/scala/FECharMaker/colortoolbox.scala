@@ -11,10 +11,7 @@ import java.util.regex.Pattern
 object ColorToolbox {
 
     extension(color: Color) {
-        def to_hex_string: String = 
-            "#" + Integer.toHexString(color.getRed())
-            + Integer.toHexString(color.getGreen())
-            + Integer.toHexString(color.getBlue())
+        def to_hex_string: String = ColorCodec.encode(color)
     }
 
     private val ColorLabelPrefSize = Dimension(50,30)
@@ -37,7 +34,9 @@ object ColorToolbox {
         , val cidxs: ColorIndices, val prefabs: List[Color], val cvpalettes: List[GameColors.ColorValPalette] = GameColors.HairCVP ) extends Elem:
         SelDisp =>
 
-        var shades = auto_shades
+        def display_name: String = label_str
+
+        var shades: Map[Int, Color] = auto_shades.toMap
 
         private val button = Button(this.label_str) {
             ColorDialog.open(SelDisp)
@@ -65,8 +64,8 @@ object ColorToolbox {
         button.preferredSize = Dimension( preferredSize.width, ButtonPrefSize.height)
         override val children = ElemLiteral(button) +: shade_vis
 
-        private def auto_shades: MapView[Int, Color] =
-            ColorIndices.to_shades( cidxs, color )
+        private def auto_shades: Map[Int, Color] =
+            ColorIndices.to_shades( cidxs, color ).toMap
 
         def refresh_shades(): Unit = 
             shade_vis.foreach( _.update_shade() )
@@ -75,22 +74,15 @@ object ColorToolbox {
             this.color = new_color
             set_shades( auto_shades )            
 
-        def set_shades( new_shades: MapView[Int, Color], new_base_color: Option[Color] = None ): Unit =
+        def set_shades( new_shades: Map[Int, Color], new_base_color: Option[Color] = None ): Unit =
             shades = new_shades
             new_base_color.foreach( nbc => this.color = nbc )
             refresh_shades()
 
-        def savestring: String = 
-            color.to_hex_string + "||" + shades.map( (k,v) => k.toString() + "->" + v.to_hex_string ).mkString("||")
-        def load_savestring(savestr: String): Unit =
-            val pipesplit = savestr.split(Pattern.quote("||"))
-            color = Color.decode( pipesplit(0) )
-            shades = (for 
-                kvs <- pipesplit.slice(1, pipesplit.length)
-                kv = kvs.split( Pattern.quote( "->" ) )
-                k = kv(0).toInt
-                v = Color.decode(kv(1))
-            yield ( k -> v )).toMap.view
+        def saved: SavedColor = SavedColor( color, shades )
+        def apply_saved( saved: SavedColor ): Unit =
+            color = saved.color
+            shades = saved.shades
             refresh_shades()
 
             

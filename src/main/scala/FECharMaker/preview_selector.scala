@@ -1,90 +1,162 @@
 package FECharMaker
 
-import javax.swing.border.LineBorder
-import java.awt.Color
+import java.awt.{BorderLayout, Color, Dimension, GridBagConstraints, GridBagLayout, GridLayout, Insets, FlowLayout}
 import java.io.File
 import javax.imageio.ImageIO
-import scala.swing.Alignment
-import scala.swing.Label
-import java.awt.Dimension
-import scala.swing.ScrollPane
+import javax.swing.{BorderFactory, JButton, JComponent, JLabel, JPanel, JScrollPane, ScrollPaneConstants}
+import javax.swing.border.EmptyBorder
+import javax.swing.{AbstractAction, KeyStroke}
+import java.awt.event.{ActionEvent, MouseAdapter, MouseEvent, MouseWheelEvent}
 import java.awt.image.BufferedImage
-import FECharMaker.deep_copy_sized
-import Toolbox.ImageSelector
 import javax.swing.ImageIcon
+import scala.collection.mutable
+import FECharMaker.Toolbox.ImageSelector
 
-object PreviewSelector extends Elem {
+object PreviewSelector {
 
-    def colorize_image(img: BufferedImage, pp: PixelParser.Type, back_image: Option[BufferedImage]=None): BufferedImage =
-        // val r = img.getRaster()
-        val ret = deep_copy_sized(img.getWidth(), img.getHeight())
+    def colorize_image(img: BufferedImage, pp: PixelParser.Type, palette: PaletteSnapshot, back_image: Option[BufferedImage]=None): BufferedImage =
+        val ret = ImageOps.blank(img.getWidth(), img.getHeight())
         def write_img( from: BufferedImage ): Unit =
             for
                 x <- 0 until from.getWidth()
                 y <- 0 until from.getHeight()
                 current = Color( from.getRGB(x,y), true )
                 if current.getAlpha() != 0
-                p = PixelParser( current, pp, GameColors.DEFAULT_BORDER_COLOR ).getRGB()
+                p = PixelParser( current, pp, GameColors.DEFAULT_BORDER_COLOR, palette ).getRGB()
             do  ret.setRGB(x, y, p)
 
         if(back_image.nonEmpty) write_img( back_image.get )
         write_img( img )
         ret
 
-    var selector: ImageSelector = null
+    private var selector: ImageSelector = null
+    private var active_glass: JPanel = null
+    private var previous_glass: JComponent = null
 
-    border = LineBorder(Color.GRAY, 5)
-    
-    class ClickablePreview(val index: Int, src: File) extends Elem:
-        CLPR =>
+    private def preview_icon(src: File, palette: PaletteSnapshot, pp: PixelParser.Type): ImageIcon =
         val back_search = src.getName().replace(".png", "b.png")
-        val img = colorize_image(ImageIO.read(src), selector.pixel_parser
-        , Resources.list.find(f => f.getName() == back_search).map(ImageIO.read))
-        // private val icon = ImageIcon(src.getAbsolutePath())
-        private val icon = ImageIcon(img)
-        private val label = Label("", icon, Alignment.Center)
-        val children = Seq(ElemLiteral(label))
-        listenTo(mouse.clicks)
-        reactions += {
-            case scala.swing.event.MouseClicked(`CLPR`, _, _, _, _) => got_click(index)
-            // case t @ _ => println(t)
-        }
-        preferredSize = Dimension(icon.getIconWidth(), icon.getIconHeight())
-        border = LineBorder(Color.BLUE)
-    
+        val img = colorize_image(
+            ImageIO.read(src),
+            pp,
+            palette,
+            Resources.list.find(f => f.getName() == back_search).map(ImageIO.read)
+        )
+        ImageIcon(img)
 
-    def populate(sel: ImageSelector): Unit = 
-        psbody.wipe_elems()
+    def close(): Unit =
+        if active_glass != null then
+            val root = FireEmblemCharacterCreator.peer.getRootPane
+            active_glass.setVisible(false)
+            root.setGlassPane(previous_glass)
+            active_glass = null
+            previous_glass = null
+            root.revalidate()
+            root.repaint()
+
+    private def show_overlay(sel: ImageSelector): Unit =
+        close()
         selector = sel
-        var y_used = 0
-        for crprev <- sel.files.zipWithIndex.map((f,i) => ClickablePreview(i,f)) do {
-            psbody.render_elem(crprev, 0, y_used)
-            y_used += crprev.preferredSize.height
+        val root = FireEmblemCharacterCreator.peer.getRootPane
+        previous_glass = root.getGlassPane.asInstanceOf[JComponent]
+
+        val palette = FireEmblemCharacterCreator.palette_snapshot
+        val icons = sel.files.zipWithIndex.map((f, i) => (i, f, preview_icon(f, palette, sel.pixel_parser)))
+        val max_w = if icons.isEmpty then 64 else icons.map(_._3.getIconWidth()).max
+        val max_h = if icons.isEmpty then 64 else icons.map(_._3.getIconHeight()).max
+
+        val columns = 5
+        val grid = new JPanel(new GridLayout(0, columns, 8, 8))
+        grid.setOpaque(false)
+        for (idx, file, icon) <- icons do
+            val btn = new JButton(icon)
+            btn.setMargin(Insets(0, 0, 0, 0))
+            btn.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4))
+            btn.setContentAreaFilled(false)
+            btn.setFocusPainted(false)
+            btn.setToolTipText(file.getName)
+            btn.setPreferredSize(Dimension(max_w + 8, max_h + 8))
+            btn.addActionListener(_ => {
+                close()
+                sel.set_by_index(idx)
+            })
+            grid.add(btn)
+
+        val scroll = new JScrollPane(grid)
+        scroll.setVerticalScrollBarPolicy(ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED)
+        scroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER)
+        scroll.getVerticalScrollBar.setUnitIncrement(max_h / 2 max 16)
+        scroll.setBorder(BorderFactory.createLineBorder(Color.GRAY))
+
+        val title = new JLabel(s"Select ${sel.label_text}  (${sel.files.length})")
+        title.setFont(title.getFont.deriveFont(java.awt.Font.BOLD, 14f))
+        val hint = new JLabel("Click a preview to select; Esc closes")
+        val header = new JPanel(new BorderLayout())
+        header.setOpaque(false)
+        header.add(title, BorderLayout.WEST)
+        header.add(hint, BorderLayout.EAST)
+
+        val close_btn = new JButton("Close")
+        close_btn.addActionListener(_ => close())
+        val footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0))
+        footer.setOpaque(false)
+        footer.add(close_btn)
+
+        val inner = new JPanel(new BorderLayout(8, 8))
+        inner.setOpaque(true)
+        inner.setBackground(new Color(238, 238, 238))
+        inner.setBorder(BorderFactory.createCompoundBorder(
+            BorderFactory.createLineBorder(new Color(50, 50, 50), 2),
+            new EmptyBorder(10, 10, 10, 10)
+        ))
+        inner.add(header, BorderLayout.NORTH)
+        inner.add(scroll, BorderLayout.CENTER)
+        inner.add(footer, BorderLayout.SOUTH)
+
+        val popup_w = math.min(math.max(460, columns * (max_w + 8) + 42), math.max(460, root.getWidth - 80))
+        val popup_h = math.min(650, math.max(260, root.getHeight - 80))
+        inner.setPreferredSize(Dimension(popup_w, popup_h))
+
+        val glass = new JPanel(new GridBagLayout()) {
+            setOpaque(false)
+            override def paintComponent(g: java.awt.Graphics): Unit =
+                g.setColor(new Color(0, 0, 0, 150))
+                g.fillRect(0, 0, getWidth, getHeight)
         }
-        // psbody.peer.setSize(Dimension(96, y_used))
-        psbody.peer.setPreferredSize(Dimension(96, y_used))
-        // psbody.revalidate()
-        psbody.repaint()
-        // scroller.repaint(Rectangle(96, y_used))
-        scroller.verticalScrollBar.unitIncrement = y_used / sel.files.length / 2
-        scroller.revalidate()
-        // scroller.repaint()
+        // a glass pane only receives mouse events where it has listeners; otherwise clicks fall through
+        glass.addMouseListener(new MouseAdapter {
+            override def mousePressed(e: MouseEvent): Unit = e.consume()
+            override def mouseReleased(e: MouseEvent): Unit = e.consume()
+            override def mouseClicked(e: MouseEvent): Unit = e.consume()
+        })
+        glass.addMouseWheelListener((e: MouseWheelEvent) => e.consume())
+        glass.add(inner, new GridBagConstraints())
+        glass.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(KeyStroke.getKeyStroke("ESCAPE"), "close")
+        glass.getActionMap().put("close", new AbstractAction {
+            def actionPerformed(e: ActionEvent): Unit = close()
+        })
+        glass.setFocusCycleRoot(true)
+        glass.setFocusTraversalPolicy(new java.awt.FocusTraversalPolicy {
+            override def getComponentAfter(c: java.awt.Container, a: java.awt.Component) = close_btn
+            override def getComponentBefore(c: java.awt.Container, a: java.awt.Component) = close_btn
+            override def getFirstComponent(c: java.awt.Container) = close_btn
+            override def getLastComponent(c: java.awt.Container) = close_btn
+            override def getDefaultComponent(c: java.awt.Container) = close_btn
+        })
 
+        active_glass = glass
+        root.setGlassPane(glass)
+        glass.setVisible(true)
+        glass.revalidate()
+        close_btn.requestFocusInWindow()
 
-    private val psbody = PointPanel()
-    // psbody.render_elem(ElemLiteral(Label("Test me")), 0, 0)
-    private val scroller = ScrollPane(psbody)
-    // scroller.verticalScrollBarPolicy = ScrollPane.BarPolicy.Always
+    def populate(sel: ImageSelector): Unit =
+        show_overlay(sel)
 
-    def got_click(index: Int) = 
-        selector.set_by_index( index )
+    def got_click(index: Int): Unit =
+        close()
+        selector.set_by_index(index)
 
-    def set_size(dim: Dimension) =
-        preferredSize = dim
-        // psbody.preferredSize = dim
-        scroller.preferredSize = dim
-
-
-    val children = Seq(ElemLiteral(scroller))
-
+    def refresh(): Unit =
+        if active_glass != null && selector != null then
+            populate(selector)
 }
